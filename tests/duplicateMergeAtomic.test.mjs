@@ -52,14 +52,14 @@ const archiveCollection = 'otv13_test_otMergeAudit';
 
 const a = { id:'A', date:'2026-12-20', department:'Production', workstation:'Sacheting', plannedStart:'08:30',
   plannedEnd:'18:00', taskType:'output', assignmentMode:'ot-task', targetRequirement:'Same task', status:'IN_PROGRESS',
-  assignedEmployeeIds:['1','2','3','4','5'], createdBy:'supervisor', createdAt:'2026-12-19T00:00:00Z', updatedAt:'2026-12-20T12:00:00Z', revision:6 };
-const b = {...a,id:'B',assignedEmployeeIds:['1','2','3','6','7','8'],createdAt:'2026-12-19T01:00:00Z'};
+  assignedEmployeeIds:['1','2','3','4','5','6','7','8'], createdBy:'supervisor', createdAt:'2026-12-19T00:00:00Z', updatedAt:'2026-12-20T12:00:00Z', revision:6 };
+const b = {...a,id:'B',assignedEmployeeIds:[...a.assignedEmployeeIds],createdAt:'2026-12-19T01:00:00Z'};
 const submission = (task, employeeId, hours=8.5) => ({
   id:task.id+'__'+employeeId, assignmentId:task.id, employeeId, employeeNameSnapshot:'Employee '+employeeId,
   employmentTypeSnapshot:'full-time',assignmentMode:'ot-task',taskDate:a.date,assignedWorkstation:a.workstation,actualWorkstation:a.workstation,
   submissionStatus:'SUBMITTED',originalOtHours:hours,effectiveOtHours:hours,submittedAt:a.updatedAt,createdAt:a.updatedAt,updatedAt:a.updatedAt,correctionHistory:[]
 });
-const original = [...a.assignedEmployeeIds.map(e=>submission(a,e)), ...b.assignedEmployeeIds.slice(0,-1).map(e=>submission(b,e))];
+const original = [...['1','2','4','5','6','7'].map(e=>submission(a,e)), ...['1','5','8'].map(e=>submission(b,e))];
 const seed = () => {
   database.clear(); injectConflict = false;
   for (const task of [a,b]) database.set(dbKey(assignmentsCollection,task.id), {id:task.id,data:structuredClone(task),updateTime:'v'+counter++});
@@ -82,12 +82,12 @@ test('merge atomically archives all original records, retains unique hours, pres
   assert(live.every(doc=>doc.id===doc.data.id && doc.data.assignmentId==='A'));
   assert.equal(live.reduce((sum,d)=>sum+otHours(d.data),0),59.5);
   const audit = await globalThis.__duplicateMergeTestDb.listServerDocuments(archiveCollection);
-  assert.equal(audit.filter(d=>d.data.kind==='submission').length,10);
+  assert.equal(audit.filter(d=>d.data.kind==='submission').length,9);
   assert.equal(audit.filter(d=>d.data.kind==='assignment').length,2);
-  assert.equal(audit.find(d=>d.data.kind==='merge').data.rawHours,85);
+  assert.equal(audit.find(d=>d.data.kind==='merge').data.rawHours,76.5);
   assert.equal(audit.find(d=>d.data.kind==='merge').data.retainedHours,59.5);
   await assert.rejects(assertNoDailyOtSubmission('6',a.date), /already submitted/);
-  await assertNoDailyOtSubmission('8',a.date);
+  await assertNoDailyOtSubmission('3',a.date);
   await assert.rejects(mergeDuplicateOtTasks(request), /duplicate|changed/i);
 });
 test('stale preview, missing selection and competing writes cannot modify existing data', async () => {
