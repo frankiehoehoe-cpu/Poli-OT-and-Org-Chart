@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
-import { getServerDocument, listServerDocuments, updateServerDocument, createServerDocument, deleteServerDocument } from '../_firebaseAdmin.js';
+import { getServerDocument, listServerDocuments, createServerDocument, deleteServerDocument, commitServerDocuments } from '../_firebaseAdmin.js';
 import { getV13Collections } from '../_v13Collections.js';
 import { getEffectiveEmployee, listEffectiveEmployees } from '../_v13Employees.js';
 import { rebuildCurrentPublicOverview } from '../_publicOverview.js';
 import { assertFullTimeOtAssignmentAllowed } from '../_otPolicy.js';
+import { readOtDayGuard } from '../_otDayGuard.js';
+import { mergeDuplicateOtTasks } from '../_mergeOtTasks.js';
+import { duplicateOtGroup, isOpenOtTask, otTaskKey } from '../../src/lib/duplicateTasks.js';
 import { requireSession } from '../_session.js';
 import { badRequest, conflict, requireV13Mutation, safeString, safeStringArray, sendApiError } from '../_v13.js';
 import { getEffectiveShiftType, getEmploymentType, getSingaporeDate, isEmployeeEligibleForAssignment, type AssignmentMode, type FullTimeOtAvailability, type PartTimeAvailability, type ShiftType, type WorkAssignment, type WorkSubmission } from '../../src/lib/workflows.js';
@@ -134,10 +137,10 @@ export default async function handler(request: Request, response: Response) {
             : items
         });
       }
-      const assignments = await Promise.all((await listServerDocuments<WorkAssignment>(collections.assignments)).map((document) => resolveLegacyShiftType({ ...document.data, id: document.id })));
+      const assignments = await Promise.all((await listServerDocuments<WorkAssignment>(collections.assignments)).map((document) => resolveLegacyShiftType({ ...document.data, id: document.id, revision: document.data.revision ?? 0 })));
       return response.status(200).json({
         assignments: session.role === 'employee'
-          ? assignments.filter((assignment) => session.employeeId && assignment.assignedEmployeeIds.includes(session.employeeId))
+          ? assignments.filter((assignment) => session.employeeId && !assignment.mergedIntoAssignmentId && assignment.assignedEmployeeIds.includes(session.employeeId))
           : assignments
       });
     }
@@ -239,13 +242,20 @@ export default async function handler(request: Request, response: Response) {
       const session = await requireV13Mutation(request, 'supervisor');
       const now = new Date().toISOString();
       const assignment = assignmentInput(request.body || {});
+      const guard = await readOtDayGuard(assignment.date);
+      if (assignment.assignmentMode === 'ot-task') {
+        const existing = (await listServerDocuments<WorkAssignment>(collections.assignments)).map(d => ({ ...d.data, id: d.id }));
+        if (existing.some(a => isOpenOtTask(a) && otTaskKey(a) === otTaskKey(assignment))) {
+          throw conflict('An identical OT task already exists. Edit the existing assignment instead.');
+        }
+      }
       await validateAssignedEmployees(assignment.assignedEmployeeIds, assignment.assignmentMode, assignment.shiftType);
       await validateNoDuplicateDailyAssignments(collections.assignments, assignment.assignedEmployeeIds, assignment.date);
       if (assignment.assignmentMode === 'ot-task') {
         await assertFullTimeOtAssignmentAllowed(assignment.assignedEmployeeIds, assignment.date);
       }
       const created: WorkAssignment = { ...assignment, createdBy: session.subject, createdAt: now, updatedAt: now, revision: 1 };
-      await createServerDocument(collections.assignments, created.id, created as unknown as Record<string, unknown>);
+      await commitServerDocuments([guard, { collection: collections.assignments, id: created.id, data: created as unknown as Record<string, unknown>, exists: false }]);
       await rebuildCurrentPublicOverview().catch((error) => {
         console.error('Public overview refresh after assignment create failed', error instanceof Error ? error.message : error);
       });
@@ -253,14 +263,25 @@ export default async function handler(request: Request, response: Response) {
     }
 
     if (request.method === 'PATCH') {
-      const session = await requireV13Mutation(request, 'supervisor');
       const id = safeString(request.body?.id, 128);
       const action = safeString(request.body?.action, 40);
+      const session = ['merge-duplicates', 'close', 'late-close'].includes(action)
+        ? await requireV13Mutation(request, 'supervisor', 'manager')
+        : await requireV13Mutation(request, 'supervisor');
+      if (action === 'merge-duplicates') {
+        const date = safeString(request.body?.date, 10);
+        if (!id || !validDate.test(date)) throw badRequest('Valid task and date required');
+        const assignment = await mergeDuplicateOtTasks({ id, date, snapshot: request.body?.snapshot,
+          chosenIds: safeStringArray(request.body?.chosenIds), actor: session.subject });
+        await rebuildCurrentPublicOverview().catch(error => console.error('Public overview refresh after merge failed', error instanceof Error ? error.message : error));
+        return response.status(200).json({ assignment });
+      }
       const document = await getServerDocument<WorkAssignment>(collections.assignments, id);
       if (!document) return response.status(404).json({ error: 'NOT_FOUND' });
-      const assignment = await resolveLegacyShiftType({ ...document.data, id });
+      const assignment = await resolveLegacyShiftType({ ...document.data, id, revision: document.data.revision ?? 0 });
       const expectedRevision = Number(request.body?.expectedRevision);
       if (!Number.isInteger(expectedRevision) || expectedRevision !== assignment.revision) throw conflict('Assignment changed');
+      const guard = await readOtDayGuard(action === 'edit' || action === 'manpower' ? safeString(request.body?.assignment?.date ?? assignment.date, 10) : assignment.date);
       const submissions = (await listServerDocuments<WorkSubmission>(collections.submissions)).map((item) => item.data).filter((submission) => submission.assignmentId === id);
       const submittedIds = new Set(submissions.map((submission) => submission.employeeId));
       const now = new Date().toISOString();
@@ -269,6 +290,10 @@ export default async function handler(request: Request, response: Response) {
       if (action === 'edit' || action === 'manpower') {
         if (assignment.status === 'CLOSED' || assignment.status === 'CANCELLED') throw conflict('Assignment is not open');
         updated = assignmentInput(request.body?.assignment || {}, assignment);
+        if (updated.assignmentMode === 'ot-task') {
+          const existing = (await listServerDocuments<WorkAssignment>(collections.assignments)).map(d => ({ ...d.data, id: d.id }));
+          if (existing.some(a => a.id !== id && isOpenOtTask(a) && otTaskKey(a) === otTaskKey(updated))) throw conflict('Identical OT task exists. Merge duplicate tasks first.');
+        }
         if (submissions.length && (updated.date !== assignment.date || updated.assignmentMode !== assignment.assignmentMode || updated.shiftType !== assignment.shiftType)) throw conflict('Date, mode and shift type are locked after submission');
         if ([...submittedIds].some((employeeId) => !updated.assignedEmployeeIds.includes(employeeId))) throw conflict('Submitted employee cannot be removed');
         await validateAssignedEmployees(updated.assignedEmployeeIds, updated.assignmentMode, updated.shiftType);
@@ -284,6 +309,10 @@ export default async function handler(request: Request, response: Response) {
         updated = { ...assignment, status: 'CANCELLED', cancelledAt: now, cancelledBy: session.subject };
       } else if (action === 'close' || action === 'late-close') {
         if (assignment.status === 'CLOSED' || assignment.status === 'CANCELLED') throw conflict('Assignment is not open');
+        if (isOpenOtTask(assignment)) {
+          const all = (await listServerDocuments<WorkAssignment>(collections.assignments)).map(d => ({ ...d.data, id: d.id }));
+          if (duplicateOtGroup(assignment, all).length > 1) throw conflict('Duplicate OT tasks must be merged before closing.');
+        }
         updated = {
           ...assignment,
           status: 'CLOSED',
@@ -298,7 +327,7 @@ export default async function handler(request: Request, response: Response) {
       }
 
       updated = { ...updated, updatedAt: now, revision: assignment.revision + 1 };
-      await updateServerDocument(collections.assignments, id, updated as unknown as Record<string, unknown>, document.updateTime);
+      await commitServerDocuments([guard, { collection: collections.assignments, id, data: updated as unknown as Record<string, unknown>, updateTime: document.updateTime }]);
       await rebuildCurrentPublicOverview().catch((error) => {
         console.error('Public overview refresh after assignment update failed', error instanceof Error ? error.message : error);
       });
@@ -310,3 +339,4 @@ export default async function handler(request: Request, response: Response) {
     return sendApiError(response, error);
   }
 }
+

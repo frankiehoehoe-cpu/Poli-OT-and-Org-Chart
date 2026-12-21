@@ -28,7 +28,7 @@ export function sendApiError(response: Response, error: unknown): Response {
   if (statusCode >= 500 && !(error instanceof V13WritesDisabledError)) {
     console.error('V1.3 API failed', error instanceof Error ? error.message : 'Unknown error');
   }
-  return response.status(statusCode).json({ error: code, ...(error instanceof V13WritesDisabledError ? { message: error.message } : {}) });
+  return response.status(statusCode).json({ error: code, ...(error instanceof Error && (error instanceof V13WritesDisabledError || statusCode === 400 || statusCode === 409) ? { message: error.message } : {}) });
 }
 
 export const conflict = (message: string) => Object.assign(new Error(message), { statusCode: 409 });
@@ -39,3 +39,4 @@ export const safeString = (value: unknown, maxLength = 200): string =>
 
 export const safeStringArray = (value: unknown, maxItems = 500): string[] =>
   Array.isArray(value) ? [...new Set(value.filter((item): item is string => typeof item === 'string').map((item) => item.trim()).filter(Boolean))].slice(0, maxItems) : [];
+

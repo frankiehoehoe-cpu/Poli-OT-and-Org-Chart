@@ -31,6 +31,10 @@ export interface WorkAssignment {
   cancelledAt?: string;
   cancelledBy?: string;
   manualEntry?: boolean;
+  mergedIntoAssignmentId?: string;
+  mergeAuditId?: string;
+  mergedAt?: string;
+  mergedBy?: string;
 }
 
 export interface CorrectionHistoryItem {
@@ -495,3 +499,4 @@ export function getPartTimeMonthlyForecast(
 }
 
 export const shiftNoticeCreatesWorkRecord = (_notice: ShiftNotice): false => false;
+
