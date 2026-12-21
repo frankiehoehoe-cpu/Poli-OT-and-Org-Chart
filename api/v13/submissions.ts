@@ -5,6 +5,7 @@ import { getV13Collections } from '../_v13Collections.js';
 import { getEffectiveEmployee } from '../_v13Employees.js';
 import { rebuildCurrentPublicOverview, updateCurrentOverviewForSubmission } from '../_publicOverview.js';
 import { assertFullTimeOtWriteWithinLimit } from '../_otPolicy.js';
+import { readOtDayGuard, assertNoDailyOtSubmission } from '../_otDayGuard.js';
 import { requireSession } from '../_session.js';
 import { badRequest, conflict, requireV13Mutation, safeString, sendApiError } from '../_v13.js';
 import {
@@ -209,6 +210,7 @@ export default async function handler(request: Request, response: Response) {
         ? 'Full-Time OT hours must use 0.5-hour increments between 0.5 and 12'
         : 'Part-Time worked hours must use 0.25-hour increments');
       if (hours > elapsedHours) throw badRequest('Recorded hours cannot exceed the start/end time span');
+      const guard = employmentType === 'full-time' ? await readOtDayGuard(date) : undefined;
       if (employmentType === 'full-time') {
         await assertFullTimeOtWriteWithinLimit({ employeeId, date, newHours: hours });
       }
@@ -217,6 +219,7 @@ export default async function handler(request: Request, response: Response) {
         .map((document) => document.data)
         .filter((submission) => submission.employeeId === employeeId && submission.taskDate === date && submission.shiftTypeSnapshot !== 'SECOND_SHIFT');
       if (sameDaySubmissions.length) throw conflict('A V1.3 record already exists for this employee/date. Use Correct instead');
+
 
       const now = new Date().toISOString();
       const assignmentId = randomUUID();
@@ -277,6 +280,7 @@ export default async function handler(request: Request, response: Response) {
         : { ...common, originalOtHours: hours, effectiveOtHours: hours };
 
       await commitServerDocuments([
+        ...(guard ? [guard] : []),
         { collection: collections.assignments, id: assignmentId, data: assignment as unknown as Record<string, unknown>, exists: false },
         { collection: collections.submissions, id: submissionId, data: submission as unknown as Record<string, unknown>, exists: false }
       ]);
@@ -305,6 +309,8 @@ export default async function handler(request: Request, response: Response) {
       if (shiftType === 'SECOND_SHIFT') throw conflict('Second Shift does not accept hours submissions');
       if (employmentType === 'full-time' && assignment.assignmentMode !== 'ot-task') throw conflict('Full-Time late entry requires an OT task');
       if (employmentType === 'part-time' && assignment.assignmentMode !== 'work-shift') throw conflict('Part-Time late entry requires a work shift');
+      const guard = employmentType === 'full-time' ? await readOtDayGuard(assignment.date) : undefined;
+      if (guard) await assertNoDailyOtSubmission(employeeId, assignment.date);
       const id = deterministicSubmissionId(assignmentId, employeeId);
       const existing = await getServerDocument<WorkSubmission>(collections.submissions, id);
       if (existing) throw conflict('Submission already exists');
@@ -345,7 +351,10 @@ export default async function handler(request: Request, response: Response) {
         submission = { ...common, originalStart, originalEnd, originalWorkedHours: workedHours, effectiveWorkedHours: workedHours };
       }
       await commitServerDocuments([
-        { collection: collections.submissions, id, data: submission as unknown as Record<string, unknown>, exists: false }
+        ...(guard ? [guard] : []),
+        { collection: collections.submissions, id, data: submission as unknown as Record<string, unknown>, exists: false },
+        { collection: collections.assignments, id: assignmentId, updateTime: assignmentDocument.updateTime,
+          data: { ...assignment, revision: (assignment.revision || 0) + 1, updatedAt: now } }
       ]);
       await updateCurrentOverviewForSubmission(submission).catch((error) => {
         console.error('Public overview refresh after late submission failed', error instanceof Error ? error.message : error);
@@ -395,6 +404,8 @@ export default async function handler(request: Request, response: Response) {
         }
         throw conflict('Submission is not permitted');
       }
+      const guard = employmentType === 'full-time' && assignment.assignmentMode === 'ot-task' ? await readOtDayGuard(assignment.date) : undefined;
+      if (guard) await assertNoDailyOtSubmission(session.employeeId, assignment.date);
       const now = new Date().toISOString();
       const actualWorkstation = safeString(request.body?.actualWorkstation, 200) || assignment.workstation;
       const common = {
@@ -431,9 +442,10 @@ export default async function handler(request: Request, response: Response) {
         ...assignment,
         status: assignment.status === 'PLANNED' ? 'IN_PROGRESS' : assignment.status,
         updatedAt: now,
-        revision: assignment.revision + 1
+        revision: (assignment.revision || 0) + 1
       };
       await commitServerDocuments([
+        ...(guard ? [guard] : []),
         { collection: collections.submissions, id, data: submission as unknown as Record<string, unknown>, exists: false },
         { collection: collections.assignments, id: assignmentId, data: updatedAssignment as unknown as Record<string, unknown>, updateTime: assignmentDocument.updateTime }
       ]);
@@ -477,3 +489,4 @@ export default async function handler(request: Request, response: Response) {
     return sendApiError(response, error);
   }
 }
+

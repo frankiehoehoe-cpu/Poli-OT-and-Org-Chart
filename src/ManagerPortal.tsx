@@ -39,7 +39,7 @@ import RosterBoard from './RosterBoard';
 import OrgChart from './components/OrgChart';
 import ManagerControlDashboard from './components/ManagerControlDashboard';
 import { getSingaporeMonth } from './lib/overtimeRisk';
-import { MixedMonthAnalytics } from './components/workflow/TaskWorkflow';
+import { MixedMonthAnalytics, TaskWorkflow } from './components/workflow/TaskWorkflow';
 import MonthlyOtPrintReport from './components/reports/MonthlyOtPrintReport';
 import { PartTimeAvailabilityCalendar } from './components/workflow/PartTimeAvailabilityCalendar';
 import { OT_V13_ENABLED } from './lib/v13Flags';
@@ -59,7 +59,7 @@ export default function ManagerPortal() {
   const [v13Aggregates, setV13Aggregates] = useState<EmployeeMonthAggregate[]>([]);
   const [monthlyOtSessions, setMonthlyOtSessions] = useState<MonthlyOtSession[]>([]);
   const [monthlyDashboardStatus, setMonthlyDashboardStatus] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'profiles' | 'report' | 'settings' | 'planning' | 'roster' | 'orgchart'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'profiles' | 'report' | 'settings' | 'planning' | 'roster' | 'orgchart' | 'tasks'>('dashboard');
   
   // Create/Edit Profile State
   const [newName, setNewName] = useState('');
@@ -113,6 +113,13 @@ export default function ManagerPortal() {
 
   useEffect(() => {
     fetchData();
+    const refresh = () => void fetchData();
+    window.addEventListener('otpro-workflow-changed', refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      window.removeEventListener('otpro-workflow-changed', refresh);
+      window.removeEventListener('focus', refresh);
+    };
   }, [selectedMonth]);
 
   useEffect(() => {
@@ -758,6 +765,12 @@ export default function ManagerPortal() {
             active={activeTab === 'planning'} 
             onClick={() => setActiveTab('planning')} 
           />
+          {OT_V13_ENABLED && <SidebarLink
+            icon={<Briefcase className="w-5 h-5" />}
+            label="Work Assignments / 加班任务"
+            active={activeTab === 'tasks'}
+            onClick={() => setActiveTab('tasks')}
+          />}
           <SidebarLink 
             icon={<MapIcon className="w-5 h-5" />} 
             label="Roster / 调度" 
@@ -819,6 +832,8 @@ export default function ManagerPortal() {
                 <>Monthly OT <span className="text-lg font-normal text-slate-700">/ 月度报告</span></>
               ) : activeTab === 'planning' ? (
                 <>Planned Overtime <span className="text-lg font-normal text-slate-700">/ 计划加班</span></>
+              ) : activeTab === 'tasks' ? (
+                <>Work Assignments <span className="text-lg font-normal text-slate-700">/ 加班任务</span></>
               ) : activeTab === 'roster' ? (
                 <>Dynamic Roster <span className="text-lg font-normal text-slate-700">/ 动态调度</span></>
               ) : activeTab === 'orgchart' ? (
@@ -843,6 +858,7 @@ export default function ManagerPortal() {
           )}
         </header>
 
+        {OT_V13_ENABLED && activeTab === 'tasks' && <TaskWorkflow role="manager" employees={employees} />}
         {activeTab === 'dashboard' && (
           <ManagerControlDashboard month={selectedMonth} onMonthChange={setSelectedMonth} employees={employees} entries={entries} otSessions={monthlyOtSessions} dataStatus={monthlyDashboardStatus} />
         )}
@@ -2286,4 +2302,5 @@ function StatCard({ label, value, icon, color }: { label: string, value: string,
     </div>
   );
 }
+
 

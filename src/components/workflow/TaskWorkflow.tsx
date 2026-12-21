@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Role, UserProfile } from '../../types';
 import { calculateWorkedHours, getEmploymentType, getMonthlyFtOtRisk, getSingaporeDate, getSingaporeTime, isEmployeeEligibleForAssignment, isFullTimeOtSubmissionOpen, isPartTimeWorkSubmissionOpen, isSundayDate, type EmployeeMonthAggregate, type FullTimeOtAvailability, type PartTimeAvailability, type ShiftType, type WorkAssignment, type WorkSubmission } from '../../lib/workflows';
+import { duplicateOtGroup, existingDailyOt, mergeRows, mergeSnapshot, otHours } from '../../lib/duplicateTasks';
 import { workflowService } from '../../lib/workflowService';
 
 const workstations = ['Mixing / 搅拌', 'Oven Drying / 烘干', 'Grinding / 研磨', 'Encapsulation / 进胶囊', 'Polishing / 抛光', 'Blistering / 压板', 'Print Code / 打码', 'Sacheting / 茶袋包装', 'Packing / 包装', 'Cleaning / 清洁', 'Changeover / 转线', 'Other Production Work / 其他生产工作'];
@@ -16,10 +17,15 @@ export function TaskWorkflow({ role, employees, employeeId }: { role: Role; empl
   const [error, setError] = useState('');
   const [showHistory, setShowHistory] = useState(false);
   const [historyQuery, setHistoryQuery] = useState('');
-  const [historyStatus, setHistoryStatus] = useState<'ALL' | 'CLOSED' | 'CANCELLED'>('ALL');
+  const [historyStatus, setHistoryStatus] = useState<'ALL' | 'CLOSED' | 'CANCELLED' | 'MERGED'>('ALL');
   const [availability, setAvailability] = useState<PartTimeAvailability[]>([]);
   const [fullTimeAvailability, setFullTimeAvailability] = useState<FullTimeOtAvailability[]>([]);
   const [showManualEntry, setShowManualEntry] = useState(false);
+  const [merging, setMerging] = useState<WorkAssignment[] | null>(null);
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const actionLock = useRef(false);
+  const canManageTasks = role === 'supervisor' || role === 'manager';
 
   const load = useCallback(async () => {
     try {
@@ -52,25 +58,47 @@ export function TaskWorkflow({ role, employees, employeeId }: { role: Role; empl
     };
   }, [load]);
   const byAssignmentEmployee = useMemo(() => new Map(submissions.map((submission) => [`${submission.assignmentId}:${submission.employeeId}`, submission])), [submissions]);
-  const visible = employeeId ? assignments.filter((assignment) => assignment.assignedEmployeeIds.includes(employeeId)) : assignments;
-  const supervisorActive = role === 'supervisor' ? visible.filter((assignment) => !['CLOSED', 'CANCELLED'].includes(assignment.status)) : visible;
-  const supervisorHistory = role === 'supervisor' ? visible.filter((assignment) => ['CLOSED', 'CANCELLED'].includes(assignment.status)) : [];
+  const employeeVisible = employeeId ? assignments.filter(a => a.assignedEmployeeIds.includes(employeeId) && !a.mergedIntoAssignmentId) : assignments;
+  const visible = role === 'employee' && employeeId ? employeeVisible.filter(a => {
+    const duplicates = duplicateOtGroup(a, employeeVisible);
+    if (duplicates.length < 2) return true;
+    const chosen = duplicates.find(task => byAssignmentEmployee.has(`${task.id}:${employeeId}`)) || duplicates[0];
+    return a.id === chosen.id;
+  }) : employeeVisible;
+  const supervisorActive = canManageTasks ? visible.filter((assignment) => !['CLOSED', 'CANCELLED'].includes(assignment.status)) : visible;
+  const supervisorHistory = canManageTasks ? visible.filter((assignment) => ['CLOSED', 'CANCELLED'].includes(assignment.status)) : [];
   const closedCount = supervisorHistory.filter((assignment) => assignment.status === 'CLOSED').length;
-  const cancelledCount = supervisorHistory.filter((assignment) => assignment.status === 'CANCELLED').length;
+  const cancelledCount = supervisorHistory.filter((assignment) => assignment.status === 'CANCELLED' && !assignment.mergedIntoAssignmentId).length;
+  const mergedCount = supervisorHistory.filter(assignment => Boolean(assignment.mergedIntoAssignmentId)).length;
   const filteredHistory = supervisorHistory.filter((assignment) => {
-    if (historyStatus !== 'ALL' && assignment.status !== historyStatus) return false;
+    if (historyStatus === 'MERGED' && !assignment.mergedIntoAssignmentId) return false;
+    if (historyStatus === 'CANCELLED' && (assignment.status !== 'CANCELLED' || assignment.mergedIntoAssignmentId)) return false;
+    if (historyStatus === 'CLOSED' && assignment.status !== 'CLOSED') return false;
     const assignedNames = assignment.assignedEmployeeIds.map((id) => employees.find((employee) => employee.id === id)?.name || '').join(' ');
     const haystack = `${assignment.date} ${assignment.workstation} ${assignment.targetRequirement} ${assignedNames}`.toLowerCase();
     return haystack.includes(historyQuery.trim().toLowerCase());
   });
 
   const action = async (assignment: WorkAssignment, value: 'cancel' | 'close' | 'late-close') => {
+    if (actionLock.current) return;
+    if (value.includes('close') && duplicateOtGroup(assignment, assignments).length > 1) {
+      setMerging(duplicateOtGroup(assignment, assignments));
+      return;
+    }
+    const pending = assignment.shiftType === 'SECOND_SHIFT' ? 0 : assignment.assignedEmployeeIds.filter(id => !byAssignmentEmployee.has(`${assignment.id}:${id}`)).length;
+    if (value.includes('close') && pending && !window.confirm(`Close with ${pending} missing submission(s)? Pending records are not counted and can still be entered by the Supervisor later. / 仍有 ${pending} 人未提交，确认关闭？漏填可由主管补录。`)) return;
+    if (value === 'cancel' && !window.confirm('Cancel this task? / 确认取消任务？')) return;
+    actionLock.current = true; setBusy(true);
     try {
       const details = value.includes('close') ? { actualResult: 'Completed', completionStatus: 'COMPLETED' } : {};
       await workflowService.assignmentAction(assignment, value, details);
       await load();
+      setNotice(value.includes('close') ? 'Task closed / 任务已关闭' : 'Task cancelled / 任务已取消');
       notifyWorkflowChanged();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Action failed'); }
+    } catch (reason) {
+      await load();
+      setError(reason instanceof Error ? reason.message : 'Action failed');
+    } finally { actionLock.current = false; setBusy(false); }
   };
 
   const correct = async (submission: WorkSubmission) => {
@@ -109,16 +137,26 @@ export function TaskWorkflow({ role, employees, employeeId }: { role: Role; empl
   };
 
   const renderAssignment = (assignment: WorkAssignment) => <article key={assignment.id} className="rounded-2xl border border-slate-200 p-4">
-    <div className="flex flex-wrap items-start justify-between gap-2"><div><p className="text-xs font-black text-indigo-600">{assignment.shiftType === 'SECOND_SHIFT' ? '2ND SHIFT / 中班' : assignment.shiftType === 'PART_TIME_SHIFT' ? 'PART-TIME SHIFT / 兼职班' : 'OT TASK'} · {assignment.date}</p><h3 className="font-black">{assignment.workstation}</h3><p className="text-sm text-slate-600">{assignment.plannedStart}–{assignment.plannedEnd} · {assignment.targetRequirement}</p></div><span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-black">{assignment.status}</span></div>
-    {role === 'employee' && employeeId && <EmployeeSubmission assignment={assignment} employee={employees.find((employee) => employee.id === employeeId)} existing={byAssignmentEmployee.get(`${assignment.id}:${employeeId}`)} saved={load} setError={setError} />}
-    {role === 'supervisor' && <>
+    <div className="flex flex-wrap items-start justify-between gap-2"><div><p className="text-xs font-black text-indigo-600">{assignment.shiftType === 'SECOND_SHIFT' ? '2ND SHIFT / 中班' : assignment.shiftType === 'PART_TIME_SHIFT' ? 'PART-TIME SHIFT / 兼职班' : 'OT TASK'} · {assignment.date}</p><h3 className="font-black">{assignment.workstation}</h3><p className="text-sm text-slate-600">{assignment.plannedStart}–{assignment.plannedEnd} · {assignment.targetRequirement}</p></div><span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-black">{assignment.mergedIntoAssignmentId ? 'MERGED / 已合并' : assignment.status}</span></div>
+    {role === 'employee' && employeeId && <EmployeeSubmission assignment={assignment} employee={employees.find((employee) => employee.id === employeeId)} existing={byAssignmentEmployee.get(`${assignment.id}:${employeeId}`)} dailyExisting={assignment.assignmentMode === 'ot-task' ? existingDailyOt(submissions, employeeId, assignment.date) : undefined} saved={load} setError={setError} />}
+    {canManageTasks && <>
+      {assignment.mergedIntoAssignmentId && <p className="mt-2 text-sm font-bold text-indigo-700">Merged into another task / 已合并至主任务 · Audit: {assignment.mergeAuditId}</p>}
+      {assignment.mergeAuditId && !assignment.mergedIntoAssignmentId && <p className="mt-2 text-sm font-bold text-emerald-700">Merged task / 已合并任务 · Audit: {assignment.mergeAuditId}</p>}
       <div className="mt-3 space-y-2">{assignment.assignedEmployeeIds.map((id) => {
         const employee = employees.find((item) => item.id === id);
         const submission = byAssignmentEmployee.get(`${assignment.id}:${id}`);
-        const canLateSubmit = Boolean(employee && !submission && assignment.shiftType !== 'SECOND_SHIFT' && assignment.date < getSingaporeDate() && assignment.status !== 'CANCELLED');
-        return <div key={id} className="flex flex-wrap items-center gap-2 rounded-xl bg-slate-50 p-3 text-sm"><strong>{employee?.name || id}</strong><span className="ml-auto">{submission ? submission.employmentTypeSnapshot === 'part-time' ? `${submission.effectiveWorkedHours ?? 0}h worked` : `${submission.effectiveOtHours ?? 0}h OT` : 'NO SUBMISSION'}</span>{submission?.lateEntry && <span className="rounded-full bg-orange-100 px-2 py-1 text-xs font-black text-orange-700">LATE ENTRY / 主管补录</span>}{submission && <button className="rounded-lg bg-amber-100 px-3 py-2 font-bold" onClick={() => void correct(submission)}>Correct</button>}{canLateSubmit && employee && <button className="rounded-lg bg-orange-100 px-3 py-2 font-bold text-orange-800" onClick={() => void lateSubmit(assignment, employee)}>Late Submission / 漏填补录</button>}</div>;
+        const dailyExisting = assignment.assignmentMode === 'ot-task' ? existingDailyOt(submissions, id, assignment.date) : undefined;
+        const canLateSubmit = Boolean(role === 'supervisor' && employee && !submission && !dailyExisting && assignment.shiftType !== 'SECOND_SHIFT' && assignment.date < getSingaporeDate() && assignment.status !== 'CANCELLED');
+        return <div key={id} className="flex flex-wrap items-center gap-2 rounded-xl bg-slate-50 p-3 text-sm"><strong>{employee?.name || id}</strong><span className="ml-auto">{submission ? submission.employmentTypeSnapshot === 'part-time' ? `${submission.effectiveWorkedHours ?? 0}h worked` : `${submission.effectiveOtHours ?? 0}h OT` : assignment.mergedIntoAssignmentId ? 'MERGED / 已归档' : dailyExisting ? 'SUBMITTED IN ANOTHER TASK / 已在另一任务提交' : 'NO SUBMISSION'}</span>{submission?.lateEntry && <span className="rounded-full bg-orange-100 px-2 py-1 text-xs font-black text-orange-700">LATE ENTRY / 主管补录</span>}{role === 'supervisor' && submission && <button className="rounded-lg bg-amber-100 px-3 py-2 font-bold" onClick={() => void correct(submission)}>Correct</button>}{canLateSubmit && employee && <button className="rounded-lg bg-orange-100 px-3 py-2 font-bold text-orange-800" onClick={() => void lateSubmit(assignment, employee)}>Late Submission / 漏填补录</button>}</div>;
       })}</div>
-      {!['CLOSED', 'CANCELLED'].includes(assignment.status) && <div className="mt-3 flex flex-wrap gap-2">{assignment.shiftType !== 'PART_TIME_SHIFT' && <button className="rounded-lg bg-slate-100 px-3 py-2 text-sm font-bold" onClick={() => setEditing(assignment)}>Edit</button>}{assignment.shiftType === 'PART_TIME_SHIFT' && <span className="rounded-lg bg-amber-50 px-3 py-2 text-sm font-bold text-amber-800">Manage in Part-Time Planning / 请在兼职排班计划管理</span>}<button className="rounded-lg bg-indigo-100 px-3 py-2 text-sm font-bold" onClick={() => void action(assignment, assignment.date < getSingaporeDate() ? 'late-close' : 'close')}>Close</button><button className="rounded-lg bg-red-50 px-3 py-2 text-sm font-bold text-red-700" onClick={() => void action(assignment, 'cancel')}>Cancel</button></div>}
+      {!['CLOSED', 'CANCELLED'].includes(assignment.status) && <div className="mt-3 flex flex-wrap gap-2">
+        {duplicateOtGroup(assignment, assignments).length > 1 ? <button disabled={busy} className="rounded-lg bg-amber-100 px-3 py-2 text-sm font-black text-amber-900" onClick={() => setMerging(duplicateOtGroup(assignment, assignments))}>Merge Duplicate Tasks / 合并重复任务</button> : <>
+          {role === 'supervisor' && assignment.shiftType !== 'PART_TIME_SHIFT' && <button disabled={busy} className="rounded-lg bg-slate-100 px-3 py-2 text-sm font-bold" onClick={() => setEditing(assignment)}>Edit</button>}
+          {role === 'supervisor' && assignment.shiftType === 'PART_TIME_SHIFT' && <span className="rounded-lg bg-amber-50 px-3 py-2 text-sm font-bold text-amber-800">Manage in Part-Time Planning / 请在兼职排班计划管理</span>}
+          <button disabled={busy} className="rounded-lg bg-indigo-100 px-3 py-2 text-sm font-bold disabled:opacity-40" onClick={() => void action(assignment, assignment.date < getSingaporeDate() ? 'late-close' : 'close')}>{busy ? 'Processing...' : 'Close / 关闭'}</button>
+          {role === 'supervisor' && <button disabled={busy || assignment.assignedEmployeeIds.some(id => byAssignmentEmployee.has(`${assignment.id}:${id}`))} className="rounded-lg bg-red-50 px-3 py-2 text-sm font-bold text-red-700 disabled:opacity-40" onClick={() => void action(assignment, 'cancel')}>Cancel</button>}
+        </>}
+      </div>}
     </>}
   </article>;
 
@@ -130,6 +168,10 @@ export function TaskWorkflow({ role, employees, employeeId }: { role: Role; empl
         <button className="rounded-xl bg-indigo-600 px-4 py-3 text-sm font-black text-white" onClick={() => setEditing(null)}>Create Assignment</button>
       </div>}
     </div>
+    {notice && <p className="rounded-xl bg-emerald-50 p-3 text-sm font-bold text-emerald-800">{notice}</p>}
+    {merging && <DuplicateMergePanel key={merging.map(a => a.id + ':' + a.revision).join('|')} tasks={merging} submissions={submissions} employees={employees}
+      onClose={() => setMerging(null)} saved={async () => { setMerging(null); await load(); setNotice('Duplicate tasks merged. Review the remaining task and click Close. / 已合并，请检查主任务后关闭。'); notifyWorkflowChanged(); }}
+      refresh={async () => { setMerging(null); await load(); }} />}
     {error && <p className="rounded-xl bg-red-50 p-3 text-sm font-bold text-red-700">{error}</p>}
     {editing !== undefined && <AssignmentEditor employees={employees} assignments={assignments} availability={availability} fullTimeAvailability={fullTimeAvailability} assignment={editing} close={() => setEditing(undefined)} saved={async () => { setEditing(undefined); await load(); notifyWorkflowChanged(); }} />}
 
@@ -140,24 +182,86 @@ export function TaskWorkflow({ role, employees, employeeId }: { role: Role; empl
     />}
 
     <div className="space-y-3">
-      {(role === 'supervisor' ? supervisorActive : visible).map(renderAssignment)}
-      {role === 'supervisor' && !supervisorActive.length && <p className="rounded-2xl bg-slate-50 p-6 text-center text-sm font-bold text-slate-500">No active V1.3 assignments / 暂无进行中的任务</p>}
-      {role !== 'supervisor' && !visible.length && <p className="rounded-2xl bg-slate-50 p-6 text-center text-sm font-bold text-slate-500">No V1.3 assignments.</p>}
+      {(canManageTasks ? supervisorActive : visible).map(renderAssignment)}
+      {canManageTasks && !supervisorActive.length && <p className="rounded-2xl bg-slate-50 p-6 text-center text-sm font-bold text-slate-500">No active V1.3 assignments / 暂无进行中的任务</p>}
+      {!canManageTasks && !visible.length && <p className="rounded-2xl bg-slate-50 p-6 text-center text-sm font-bold text-slate-500">No V1.3 assignments.</p>}
     </div>
 
-    {role === 'supervisor' && supervisorHistory.length > 0 && <section className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+    {canManageTasks && supervisorHistory.length > 0 && <section className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
       <button type="button" className="flex w-full items-center justify-between gap-3 text-left" onClick={() => setShowHistory((value) => !value)}>
-        <div><p className="font-black text-slate-900">Task History / 历史记录</p><p className="mt-1 text-xs font-bold text-slate-500">Closed {closedCount} · Cancelled {cancelledCount}</p></div>
+        <div><p className="font-black text-slate-900">Task History / 历史记录</p><p className="mt-1 text-xs font-bold text-slate-500">Closed {closedCount} · Merged {mergedCount} · Cancelled {cancelledCount}</p></div>
         <span className="rounded-full bg-white px-3 py-2 text-xs font-black text-indigo-700 shadow-sm">{showHistory ? 'Hide / 收起' : 'View History / 查看记录'}</span>
       </button>
       {showHistory && <div className="mt-4 space-y-3">
         <div className="grid gap-2 sm:grid-cols-[1fr_auto]">
           <input className="rounded-xl border bg-white p-3 text-sm" placeholder="Search date, employee, workstation / 搜索日期、员工、工位" value={historyQuery} onChange={(event) => setHistoryQuery(event.target.value)} />
-          <select className="rounded-xl border bg-white p-3 text-sm font-bold" value={historyStatus} onChange={(event) => setHistoryStatus(event.target.value as 'ALL' | 'CLOSED' | 'CANCELLED')}><option value="ALL">All History / 全部</option><option value="CLOSED">Closed / 已关闭</option><option value="CANCELLED">Cancelled / 已取消</option></select>
+          <select className="rounded-xl border bg-white p-3 text-sm font-bold" value={historyStatus} onChange={(event) => setHistoryStatus(event.target.value as 'ALL' | 'CLOSED' | 'CANCELLED' | 'MERGED')}><option value="ALL">All History / 全部</option><option value="CLOSED">Closed / 已关闭</option><option value="CANCELLED">Cancelled / 已取消</option><option value="MERGED">Merged / 已合并</option></select>
         </div>
         {filteredHistory.length > 0 ? filteredHistory.map(renderAssignment) : <p className="rounded-xl bg-white p-4 text-center text-sm font-bold text-slate-500">No matching history / 没有符合的历史记录</p>}
       </div>}
     </section>}
+  </section>;
+}
+
+function DuplicateMergePanel({ tasks, submissions, employees, onClose, saved, refresh }: {
+  tasks: WorkAssignment[]; submissions: WorkSubmission[]; employees: UserProfile[];
+  onClose: () => void; saved: () => Promise<void>; refresh: () => Promise<void>;
+}) {
+  const [preview] = useState(() => ({ rows: mergeRows(tasks, submissions), snapshot: mergeSnapshot(tasks, submissions) }));
+  const [selection, setSelection] = useState<Record<string, string>>(() => Object.fromEntries(
+    preview.rows.filter(row => row.suggestedId).map(row => [row.employeeId, row.suggestedId!])
+  ));
+  const [confirmed, setConfirmed] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const lock = useRef(false);
+  const rawHours = preview.rows.flatMap(r => r.options).reduce((sum, s) => sum + otHours(s), 0);
+  const retainedHours = preview.rows.reduce((sum, r) => sum + (r.options.find(s => s.id === selection[r.employeeId]) ? otHours(r.options.find(s => s.id === selection[r.employeeId])!) : 0), 0);
+  const pending = preview.rows.filter(r => !r.options.length).length;
+  const complete = preview.rows.every(r => !r.options.length || r.options.some(s => s.id === selection[r.employeeId]));
+  const submit = async () => {
+    if (lock.current || !confirmed || !complete) return;
+    lock.current = true; setSaving(true); setError('');
+    try {
+      await workflowService.mergeDuplicateTasks(tasks[0], preview.snapshot, Object.values(selection));
+      await saved();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Merge failed'); }
+    finally { lock.current = false; setSaving(false); }
+  };
+  return <section role="dialog" aria-label="Merge duplicate tasks" className="space-y-4 rounded-2xl border-2 border-amber-300 bg-amber-50 p-4">
+    <div><h3 className="text-lg font-black text-amber-900">Merge Duplicate Tasks / 合并重复任务</h3>
+      <p className="mt-1 text-sm text-slate-700">{tasks[0].date} · {tasks[0].workstation} · {tasks[0].plannedStart}–{tasks[0].plannedEnd}</p>
+      <p className="text-sm text-slate-700">{tasks[0].targetRequirement}</p>
+      <p className="mt-2 text-sm font-bold">Keep the earliest task; archive original submissions and duplicate task records. / 保留最早创建的主任务，原始资料完整归档。</p>
+    </div>
+    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+      {[[tasks.length, 'Tasks / 任务'], [preview.rows.length, 'Employees / 员工'], [rawHours + 'h', 'Before / 原合计'], [complete ? retainedHours + 'h' : '—', 'After / 保留合计']].map(([value, label]) => <div key={label} className="rounded-lg bg-white p-3"><p className="text-xs font-bold text-slate-500">{label}</p><p className="text-xl font-black tabular-nums">{value}</p></div>)}
+    </div>
+    <div className="space-y-2">
+      {preview.rows.map(row => <div key={row.employeeId} className="rounded-xl bg-white p-3">
+        <div className="flex justify-between gap-2"><strong>{employees.find(e => e.id === row.employeeId)?.name || row.options[0]?.employeeNameSnapshot || row.employeeId}</strong>
+          <span className="text-xs font-bold text-slate-600">{row.options.length === 0 ? 'PENDING / 未提交' : row.options.length === 1 ? 'KEEP / 保留' : 'DUPLICATE / 重复'}</span></div>
+        {row.options.length === 1 && <p className="mt-1 text-sm">{otHours(row.options[0])}h OT · {row.options[0].actualWorkstation}</p>}
+        {row.options.length > 1 && <div className="mt-2 space-y-1">
+          {!row.suggestedId && <p className="text-sm font-bold text-red-700">Records differ — choose the correct one. / 记录不同，必须核对后选择。</p>}
+          {row.options.map(option => <label key={option.id} className="flex gap-2 rounded-lg border p-2 text-sm">
+            <input type="radio" name={`keep-${row.employeeId}`} checked={selection[row.employeeId] === option.id} disabled={saving}
+              onChange={() => { setSelection(previous => ({ ...previous, [row.employeeId]: option.id })); setConfirmed(false); }}/>
+            <span><strong>{otHours(option)}h</strong> · {option.actualWorkstation} · Task {tasks.findIndex(a => a.id === option.assignmentId) + 1}
+              {option.correctedAt ? ' · Corrected / 已修正' : ''}{option.lateEntry ? ' · Late entry / 补录' : ''}
+              <span className="block text-xs text-slate-500">{option.submittedAt} {option.correctionNote || option.lateEntryReason || ''}</span></span>
+          </label>)}
+        </div>}
+      </div>)}
+    </div>
+    <p className="text-sm font-bold text-slate-700">{pending} pending / 未提交；{complete ? ` ${(rawHours - retainedHours).toFixed(1)}h duplicate hours will be excluded / 重复工时将排除。` : ' Resolve differences before confirming / 请先核对差异。'}</p>
+    <label className="flex gap-2 text-sm font-bold"><input type="checkbox" checked={confirmed} disabled={!complete || saving} onChange={e => setConfirmed(e.target.checked)}/>I verified the records and authorize the merge. / 我已核对记录并确认合并。</label>
+    {error && <p className="rounded-lg bg-red-100 p-3 text-sm font-bold text-red-800">{error}</p>}
+    <div className="flex flex-wrap gap-2">
+      <button disabled={saving} onClick={onClose} className="rounded-xl border bg-white px-4 py-3 font-bold">Cancel / 取消</button>
+      {error && <button disabled={saving} onClick={() => void refresh()} className="rounded-xl border bg-white px-4 py-3 font-bold">Refresh / 刷新</button>}
+      <button disabled={saving || !complete || !confirmed} onClick={() => void submit()} className="rounded-xl bg-indigo-600 px-4 py-3 font-black text-white disabled:opacity-40">{saving ? 'Merging...' : 'Confirm Merge / 确认合并'}</button>
+    </div>
   </section>;
 }
 
@@ -167,6 +271,8 @@ function AssignmentEditor({ employees, assignments, availability, fullTimeAvaila
   const [selected, setSelected] = useState<string[]>(assignment?.assignedEmployeeIds || []);
   const [form, setForm] = useState({ date: assignment?.date || getSingaporeDate(), department: assignment?.department || 'Production', workstation: assignment?.workstation || workstations[7], product: assignment?.product || '', batchNo: assignment?.batchNo || '', plannedStart: assignment?.plannedStart || '18:00', plannedEnd: assignment?.plannedEnd || '21:00', targetRequirement: assignment?.targetRequirement || '' });
   const [error, setError] = useState('');
+  const saveLock = useRef(false);
+  const [saving, setSaving] = useState(false);
   const [monthAggregates, setMonthAggregates] = useState<EmployeeMonthAggregate[]>([]);
   const [riskLoading, setRiskLoading] = useState(false);
 
@@ -223,8 +329,11 @@ function AssignmentEditor({ employees, assignments, availability, fullTimeAvaila
     });
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (saveLock.current) return;
+    saveLock.current = true; setSaving(true); setError('');
     try { await workflowService.saveAssignment({ ...form, assignmentMode: mode, ...(mode === 'work-shift' ? { shiftType } : { shiftType: undefined }), taskType: 'output', assignedEmployeeIds: selected }, assignment || undefined); await saved(); }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'Save failed'); }
+    finally { saveLock.current = false; setSaving(false); }
   };
   return <form onSubmit={submit} className="grid gap-3 rounded-2xl bg-slate-50 p-4 sm:grid-cols-2">
     <label className="text-sm font-bold">Assignment Type<select className="mt-1 w-full rounded-xl border p-3" value={mode} disabled={Boolean(assignment)} onChange={(event) => { const nextMode = event.target.value as 'ot-task' | 'work-shift'; setMode(nextMode); setShiftType('SECOND_SHIFT'); setSelected([]); }}><option value="ot-task">OT Task</option><option value="work-shift">Work Shift</option></select></label>
@@ -262,18 +371,21 @@ function AssignmentEditor({ employees, assignments, availability, fullTimeAvaila
       return <label key={employee.id} className={`flex min-h-11 items-center gap-2 rounded-xl px-2 ${riskRowClass} ${blockedByLimit ? 'cursor-not-allowed opacity-80' : ''}`}><input type="checkbox" disabled={blockedByLimit || riskLoading} checked={selected.includes(employee.id)} onChange={() => setSelected((current) => current.includes(employee.id) ? current.filter((id) => id !== employee.id) : [...current, employee.id])}/><span className={blockedByLimit ? 'font-black text-rose-900' : ''}>{employee.name}</span><div className="ml-auto flex flex-wrap items-center justify-end gap-1">{mode === 'ot-task' && otRisk.level === 'LIMIT_REACHED' && <span className={`rounded-full px-2 py-1 text-[10px] font-black ${sunday2x ? 'bg-violet-100 text-violet-700' : 'bg-rose-700 text-white'}`}>{sunday2x ? `SUNDAY 2.0× ALLOWED / 星期日可安排 · 1.5× ${monthlyOtHours.toFixed(1)}/72h` : `OT LIMIT REACHED / 已达上限 · ${monthlyOtHours.toFixed(1)}/72h`}</span>}{mode === 'ot-task' && otRisk.level === 'CRITICAL' && <span className="rounded-full bg-red-100 px-2 py-1 text-[10px] font-black text-red-700">CRITICAL · {monthlyOtHours.toFixed(1)}/72h</span>}{mode === 'ot-task' && otRisk.level === 'WATCH' && <span className="rounded-full bg-amber-100 px-2 py-1 text-[10px] font-black text-amber-700">WATCH · {monthlyOtHours.toFixed(1)}/72h</span>}{mode === 'ot-task' && otRisk.level !== 'LIMIT_REACHED' && <span className={`rounded-full px-2 py-1 text-[10px] font-black ${fullTimeOtAvailable ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>{fullTimeOtAvailable ? 'AVAILABLE / 可加班' : 'NOT PLANNED / 未计划'}</span>}{mode === 'work-shift' && shiftType === 'PART_TIME_SHIFT' && <span className={`rounded-full px-2 py-1 text-[10px] font-black ${partTimeAvailabilityMarked ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>{partTimeAvailabilityMarked ? 'AVAILABLE / 可上班' : 'NOT MARKED / 未标可上班'}</span>}</div></label>;
     })}</div>
     {error && <p className="text-sm font-bold text-red-700 sm:col-span-2">{error}</p>}
-    <div className="flex gap-2 sm:col-span-2"><button type="button" className="flex-1 rounded-xl border p-3 font-bold" onClick={close}>Cancel</button><button disabled={!selected.length} className="flex-1 rounded-xl bg-indigo-600 p-3 font-black text-white disabled:opacity-40">Save</button></div>
+    <div className="flex gap-2 sm:col-span-2"><button type="button" className="flex-1 rounded-xl border p-3 font-bold" onClick={close}>Cancel</button><button disabled={!selected.length || saving} className="flex-1 rounded-xl bg-indigo-600 p-3 font-black text-white disabled:opacity-40">{saving ? 'Saving...' : 'Save'}</button></div>
   </form>;
 }
 
-function EmployeeSubmission({ assignment, employee, existing, saved, setError }: { assignment: WorkAssignment; employee?: UserProfile; existing?: WorkSubmission; saved: () => Promise<void>; setError: (value: string) => void }) {
+function EmployeeSubmission({ assignment, employee, existing, dailyExisting, saved, setError }: { assignment: WorkAssignment; employee?: UserProfile; existing?: WorkSubmission; dailyExisting?: WorkSubmission; saved: () => Promise<void>; setError: (value: string) => void }) {
   const [hours, setHours] = useState('');
+  const [sending, setSending] = useState(false);
+  const submitLock = useRef(false);
   const [start, setStart] = useState(assignment.plannedStart);
   const [end, setEnd] = useState(assignment.plannedEnd);
   if (!employee) return null;
   if (assignment.shiftType === 'SECOND_SHIFT') return <div className="mt-3 rounded-xl bg-indigo-50 p-3 text-sm text-indigo-900"><strong>2ND SHIFT / 中班</strong><p>{assignment.date} · {assignment.plannedStart}–{assignment.plannedEnd} · {assignment.workstation}</p><p>{assignment.targetRequirement}</p><p className="mt-1 font-black">NO HOURS SUBMISSION REQUIRED / 无需填写工时</p></div>;
   if (existing) return <p className="mt-3 rounded-xl bg-emerald-50 p-3 text-sm font-bold text-emerald-800">Submitted: {existing.employmentTypeSnapshot === 'part-time' ? `${existing.effectiveWorkedHours} worked hours` : `${existing.effectiveOtHours} OT hours`}{existing.lateEntry ? ' · Supervisor late entry / 主管补录' : ''}</p>;
 
+  if (dailyExisting) return <p className="mt-3 rounded-xl bg-emerald-50 p-3 text-sm font-bold text-emerald-800">Already submitted {otHours(dailyExisting)}h for this date / 当天已提交，无需重复填写</p>;
   const employmentType = getEmploymentType(employee);
   const eligibleForAssignment = isEmployeeEligibleForAssignment(employmentType, assignment.assignmentMode, assignment.assignmentMode === 'work-shift' ? assignment.shiftType : undefined);
   if (!eligibleForAssignment) return <p className="mt-3 rounded-xl bg-slate-100 p-3 text-sm font-bold text-slate-700">Assignment no longer matches employment type / 此任务与当前雇佣类型不匹配</p>;
@@ -297,6 +409,8 @@ function EmployeeSubmission({ assignment, employee, existing, saved, setError }:
   const allowed = isTodayOpen && windowOpen;
 
   const submit = async () => {
+    if (submitLock.current) return;
+    submitLock.current = true; setSending(true);
     try {
       await workflowService.submit({
         assignmentId: assignment.id,
@@ -306,7 +420,7 @@ function EmployeeSubmission({ assignment, employee, existing, saved, setError }:
       notifyWorkflowChanged();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Submission failed');
-    }
+    } finally { submitLock.current = false; setSending(false); }
   };
 
   return (
@@ -332,7 +446,7 @@ function EmployeeSubmission({ assignment, employee, existing, saved, setError }:
           ) : (
             <Field label="OT Hours / 加班时数"><input type="number" min="0.5" max="12" step="0.5" value={hours} onChange={(event) => setHours(event.target.value)} /></Field>
           )}
-          <button disabled={!allowed} className="min-h-12 rounded-xl bg-indigo-600 px-4 font-black text-white disabled:opacity-40" onClick={() => void submit()}>Submit</button>
+          <button disabled={!allowed || sending} className="min-h-12 rounded-xl bg-indigo-600 px-4 font-black text-white disabled:opacity-40" onClick={() => void submit()}>{sending ? 'Submitting...' : 'Submit'}</button>
         </div>
       )}
     </div>

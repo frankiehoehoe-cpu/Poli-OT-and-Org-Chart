@@ -73,7 +73,12 @@ async function firestoreFailure(response: Response, context: string): Promise<Er
   } catch {
     // Keep the status-only error if Firestore does not return JSON.
   }
-  return new Error(`${context} (${response.status})${detail}`);
+  const error = new Error(`${context} (${response.status})${detail}`);
+  // Optimistic concurrency failures must be actionable instead of returning a generic 500.
+  if (response.status === 409 || (response.status === 400 && /FAILED_PRECONDITION|ALREADY_EXISTS|ABORTED/.test(detail)) || response.status === 412) {
+    return Object.assign(new Error('Data changed in another request. Refresh and retry.'), { statusCode: 409 });
+  }
+  return error;
 }
 
 const value = (field?: FirestoreValue): unknown => {
@@ -261,21 +266,23 @@ export interface ServerCommitWrite {
   collection: string;
   id: string;
   data: Record<string, unknown>;
+  delete?: boolean;
   exists?: boolean;
   updateTime?: string;
 }
 
 export async function commitServerDocuments(writes: ServerCommitWrite[]): Promise<void> {
+  if (writes.some(write => !validDocumentId(write.collection) || !validDocumentId(write.id))) throw new Error('Invalid document path');
   const account = credentials();
   const prefix = `projects/${account.project_id}/databases/${FIRESTORE_DATABASE_ID}/documents`;
   const response = await databaseRequest('documents:commit', {
     method: 'POST',
     body: JSON.stringify({
       writes: writes.map((write) => ({
-        update: {
+        ...(write.delete ? { delete: `${prefix}/${write.collection}/${write.id}` } : { update: {
           name: `${prefix}/${write.collection}/${write.id}`,
           fields: documentFields(write.data)
-        },
+        } }),
         ...(write.updateTime ? { currentDocument: { updateTime: write.updateTime } } :
           write.exists !== undefined ? { currentDocument: { exists: write.exists } } : {})
       }))
@@ -283,3 +290,4 @@ export async function commitServerDocuments(writes: ServerCommitWrite[]): Promis
   });
   if (!response.ok) throw await firestoreFailure(response, 'Atomic commit failed');
 }
+

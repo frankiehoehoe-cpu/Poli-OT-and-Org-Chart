@@ -70,6 +70,11 @@ export const workflowService = {
       method: 'PATCH', body: JSON.stringify({ id: assignment.id, action, expectedRevision: assignment.revision, ...details })
     })).assignment;
   },
+  async mergeDuplicateTasks(assignment: WorkAssignment, snapshot: string, chosenIds: string[]): Promise<WorkAssignment> {
+    return (await api<{ assignment: WorkAssignment }>('/api/v13/assignments', {
+      method: 'PATCH', body: JSON.stringify({ id: assignment.id, action: 'merge-duplicates', date: assignment.date, snapshot, chosenIds })
+    })).assignment;
+  },
   async submissions(month?: string): Promise<WorkSubmission[]> {
     return (await api<{ submissions: WorkSubmission[] }>(`/api/v13/submissions${month ? `?month=${encodeURIComponent(month)}` : ''}`)).submissions;
   },
@@ -131,3 +136,4 @@ export const workflowService = {
     return api(`/api/v13/month?month=${encodeURIComponent(month)}`);
   }
 };
+
